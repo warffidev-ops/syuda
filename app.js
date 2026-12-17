@@ -54,17 +54,67 @@ const cfgOverride = ls.get('cfg', null);
 const CFG = cfgOverride && cfgOverride.url ? cfgOverride : (window.TAINIK_CONFIG || {});
 const LIVE = !!(CFG.url && CFG.key);
 
+const BASE = CFG.url && CFG.url.replace(/\/+$/, '');
+
+/* ---------- auth: вход по коду из письма (Supabase Auth, без SDK) ---------- */
+const auth = (() => {
+  let s = ls.get('session', null), refreshing = null;
+  const save = v => { s = v; ls.set('session', v); };
+  const post = async (path, body, bearer) => {
+    const h = { apikey: CFG.key, 'Content-Type': 'application/json' };
+    if (bearer) h.Authorization = 'Bearer ' + bearer;
+    const r = await fetch(BASE + '/auth/v1/' + path, { method: 'POST', headers: h, body: JSON.stringify(body || {}) });
+    const j = await r.json().catch(() => ({}));
+    if (!r.ok) { const e = new Error(authMsg(j, r.status)); e.status = r.status; throw e; }
+    return j;
+  };
+  const keep = j => save({ at: j.access_token, rt: j.refresh_token, exp: Math.floor(Date.now() / 1000) + (j.expires_in || 3600),
+    id: j.user?.id ?? s?.id, email: j.user?.email ?? s?.email });
+  return {
+    get user() { return s ? { id: s.id, email: s.email } : null; },
+    sendCode: email => post('otp', { email, create_user: true }),
+    async verify(email, code) {
+      try { keep(await post('verify', { type: 'email', email, token: code })); }
+      catch (e) { try { keep(await post('verify', { type: 'signup', email, token: code })); } catch { throw e; } }
+    },
+    async token() {
+      if (!s) return null;
+      if (s.exp - 60 > Date.now() / 1000) return s.at;
+      refreshing ??= post('token?grant_type=refresh_token', { refresh_token: s.rt }).then(keep)
+        .catch(e => { if (e.status >= 400 && e.status < 500) { save(null); onLogout(); } throw e; })
+        .finally(() => { refreshing = null; });
+      await refreshing; return s?.at ?? null;
+    },
+    async logout() { const t = s?.at; save(null); if (t) post('logout', {}, t).catch(() => {}); }
+  };
+})();
+function authMsg(j, st) {
+  const m = j.msg || j.error_description || j.message || j.error || '';
+  if (st === 429 || /rate limit|security purposes/i.test(m)) return 'Слишком часто. Подожди минуту и попробуй снова';
+  if (/expired|invalid/i.test(m) && /token|otp/i.test(m)) return 'Код неверный или устарел';
+  if (/invalid.*email|email.*invalid/i.test(m)) return 'Проверь адрес почты';
+  if (/signups not allowed/i.test(m)) return 'Регистрация новых пользователей закрыта';
+  if (/sending|smtp|mail/i.test(m)) return 'Почта не отправилась. Проверь настройки SMTP в Supabase';
+  return m || ('Ошибка ' + st);
+}
+let profileName = ls.get('profileName', '');
+
 const remote = (() => {
-  const base = CFG.url && CFG.url.replace(/\/+$/, '');
-  const hdr = (extra = {}) => {
+  const base = BASE;
+  const hdr = async (extra = {}) => {
     const h = { apikey: CFG.key, ...extra };
-    if (/^eyJ/.test(CFG.key)) h.Authorization = 'Bearer ' + CFG.key;
+    const t = await auth.token().catch(() => null);
+    if (t) h.Authorization = 'Bearer ' + t;
+    else if (/^eyJ/.test(CFG.key)) h.Authorization = 'Bearer ' + CFG.key;
     return h;
   };
   const call = async (path, opt = {}) => {
-    const r = await fetch(base + path, { ...opt, headers: hdr({ 'Content-Type': 'application/json', ...(opt.headers || {}) }) });
+    const r = await fetch(base + path, { ...opt, headers: await hdr({ 'Content-Type': 'application/json', ...(opt.headers || {}) }) });
     const t = await r.text();
-    if (!r.ok) { let m = t; try { m = JSON.parse(t).message || t; } catch {} throw new Error(m || ('HTTP ' + r.status)); }
+    if (!r.ok) {
+      let m = t, code; try { const j = JSON.parse(t); m = j.message || t; code = j.code; } catch {}
+      const e = new Error(m || ('HTTP ' + r.status)); e.needLogin = code === '28000' || r.status === 401; throw e;
+    }
     return t ? JSON.parse(t) : null;
   };
   const rpc = (fn, body) => call('/rest/v1/rpc/' + fn, { method: 'POST', body: JSON.stringify(body) });
@@ -75,17 +125,22 @@ const remote = (() => {
     },
     async upload(blob) {
       const name = new Date().toISOString().slice(0, 10) + '/' + rid(12) + '.jpg';
-      const r = await fetch(`${base}/storage/v1/object/photos/${name}`, { method: 'POST', body: blob, headers: hdr({ 'Content-Type': 'image/jpeg' }) });
+      const r = await fetch(`${base}/storage/v1/object/photos/${name}`, { method: 'POST', body: blob, headers: await hdr({ 'Content-Type': 'image/jpeg' }) });
       if (!r.ok) throw new Error('Фото не загрузилось: ' + (await r.text()));
       return `${base}/storage/v1/object/public/photos/${name}`;
     },
     async create(p, blob) {
       if (blob) p.photo = await this.upload(blob);
-      return rpc('create_drop', { p: { ...p, token } });
+      return rpc('create_drop', { p });
     },
-    open: (id, o) => rpc('open_drop', { p_id: id, p_lat: o.lat ?? null, p_lng: o.lng ?? null, p_token: token, p_finder: myName || 'аноним', p_answer: o.answer ?? null }),
-    sign: (id, note) => rpc('sign_drop', { p_id: id, p_token: token, p_note: note }),
-    remove: (id) => rpc('delete_drop', { p_id: id, p_token: token })
+    open: (id, o) => rpc('open_drop', { p_id: id, p_lat: o.lat ?? null, p_lng: o.lng ?? null, p_answer: o.answer ?? null }),
+    sign: (id, note) => rpc('sign_drop', { p_id: id, p_note: note }),
+    remove: (id) => rpc('delete_drop', { p_id: id }),
+    async getProfile(id) { return (await call(`/rest/v1/profiles?id=eq.${encodeURIComponent(id)}&select=name`))[0]?.name || null; },
+    saveProfile: (id, name) => call('/rest/v1/profiles?on_conflict=id', { method: 'POST', headers: { Prefer: 'resolution=merge-duplicates,return=minimal' }, body: JSON.stringify({ id, name }) }),
+    claim: () => rpc('claim_device', { p_token: token }),
+    myFinds: () => rpc('my_finds', {}),
+    async myDrops(id) { return (await call(`/rest/v1/drops?owner=eq.${encodeURIComponent(id)}&select=id`)).map(x => x.id); }
   };
 })();
 
@@ -125,6 +180,104 @@ const local = (() => {
   };
 })();
 const store = LIVE ? remote : local;
+const authorName = () => LIVE ? (profileName || 'аноним') : (myName || 'аноним');
+
+/* ---------- login ---------- */
+const needsLogin = () => LIVE && !auth.user;
+let login = null; // { step, email, then, err, busy, cooldown }
+function requireLogin(then) {
+  if (!needsLogin()) return then(), true;
+  login = { step: 'email', email: ls.get('lastEmail', ''), then }; renderLogin(); return false;
+}
+function renderLogin() {
+  const L_ = login; current = null;
+  let h = `<h2 id="sheetTitle">${L_.step === 'name' ? 'Как тебя называть?' : 'Вход'}</h2>`;
+  if (L_.step === 'email') h += `<p class="hint" style="font-size:15px">Без паролей: пришлём на почту код из цифр. Аккаунт нужен, чтобы прятать и открывать тайники — смотреть карту можно и так.</p>
+    <label for="lEmail">Почта</label>
+    <input type="email" id="lEmail" autocomplete="email" inputmode="email" autocapitalize="off" spellcheck="false" placeholder="you@mail.ru" value="${esc(L_.email || '')}">
+    ${L_.err ? `<div class="err">${esc(L_.err)}</div>` : ''}
+    <div class="row"><button class="btn red" id="lGo">${L_.busy ? 'Отправляю…' : 'Получить код'}</button></div>`;
+  if (L_.step === 'code') h += `<p class="hint" style="font-size:15px">Код отправлен на <b>${esc(L_.email)}</b>. Если письма нет — загляни в «Спам».</p>
+    <label for="lCode">Код из письма</label>
+    <input type="text" id="lCode" inputmode="numeric" autocomplete="one-time-code" maxlength="10" placeholder="123456" style="font-size:24px;letter-spacing:.2em;font-weight:800">
+    ${L_.err ? `<div class="err">${esc(L_.err)}</div>` : ''}
+    <div class="row"><button class="btn red" id="lGo">${L_.busy ? 'Проверяю…' : 'Войти'}</button></div>
+    <div class="row"><button class="btn ghost" id="lBack">Другая почта</button><button class="btn ghost" id="lAgain" ${L_.cooldown ? 'disabled' : ''}>${L_.cooldown ? `Ещё раз через ${L_.cooldown} с` : 'Отправить ещё раз'}</button></div>`;
+  if (L_.step === 'name') h += `<p class="hint" style="font-size:15px">Ник видят все: им подписаны твои тайники и находки.</p>
+    <label for="lNick">Ник</label>
+    <input type="text" id="lNick" maxlength="40" autocomplete="nickname" placeholder="Например, Лис" value="${esc(L_.nick ?? myName ?? '')}">
+    ${L_.err ? `<div class="err">${esc(L_.err)}</div>` : ''}
+    <div class="row"><button class="btn red" id="lGo">${L_.busy ? 'Сохраняю…' : 'Готово'}</button></div>`;
+  openSheet(h);
+  const inp = $('#lEmail') || $('#lCode') || $('#lNick');
+  inp.addEventListener('keydown', e => { if (e.key === 'Enter') $('#lGo').click(); });
+  if ($('#lCode')) $('#lCode').addEventListener('input', e => { const v = e.target.value.replace(/\D/g, ''); e.target.value = v; if (v.length === 6 && !login.busy) $('#lGo').click(); });
+  $('#lGo').disabled = !!L_.busy;
+  $('#lGo').onclick = loginStep;
+  $('#lBack')?.addEventListener('click', () => { login.step = 'email'; login.err = null; renderLogin(); });
+  $('#lAgain')?.addEventListener('click', () => { login.step = 'email'; loginStep(); });
+  setTimeout(() => inp.focus(), 250);
+}
+let cdT;
+function startCooldown() {
+  clearInterval(cdT); login.cooldown = 60;
+  cdT = setInterval(() => {
+    if (!login) return clearInterval(cdT);
+    login.cooldown--; if (login.cooldown <= 0) { login.cooldown = 0; clearInterval(cdT); }
+    const b = $('#lAgain'); if (b) { b.disabled = !!login.cooldown; b.textContent = login.cooldown ? `Ещё раз через ${login.cooldown} с` : 'Отправить ещё раз'; }
+  }, 1000);
+}
+async function loginStep() {
+  const L_ = login; if (!L_ || L_.busy) return;
+  L_.err = null;
+  try {
+    if (L_.step === 'email') {
+      const email = ($('#lEmail')?.value ?? L_.email).trim().toLowerCase();
+      if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) { L_.err = 'Проверь адрес почты'; return renderLogin(); }
+      L_.email = email; ls.set('lastEmail', email); L_.busy = true; renderLogin();
+      await auth.sendCode(email);
+      L_.busy = false; L_.step = 'code'; startCooldown(); renderLogin();
+    } else if (L_.step === 'code') {
+      const code = $('#lCode').value.trim();
+      if (code.length < 6) { L_.err = 'Введи код из письма'; return renderLogin(); }
+      L_.busy = true; renderLogin();
+      await auth.verify(L_.email, code);
+      profileName = (await remote.getProfile(auth.user.id)) || '';
+      ls.set('profileName', profileName);
+      L_.busy = false;
+      if (!profileName) { L_.step = 'name'; return renderLogin(); }
+      await afterLogin();
+    } else if (L_.step === 'name') {
+      const nick = $('#lNick').value.trim(); L_.nick = nick;
+      if (!nick) { L_.err = 'Придумай ник'; return renderLogin(); }
+      L_.busy = true; renderLogin();
+      await remote.saveProfile(auth.user.id, nick);
+      profileName = nick; ls.set('profileName', nick); L_.busy = false;
+      await afterLogin();
+    }
+  } catch (e) { L_.busy = false; L_.err = e.message; renderLogin(); }
+}
+async function afterLogin() {
+  const then = login?.then; login = null; clearInterval(cdT);
+  closeSheet(); toast('Ты вошёл как ' + profileName);
+  try { await remote.claim(); } catch (e) { console.warn(e); }
+  await syncMine();
+  load();
+  if (then) then();
+}
+async function syncMine() {
+  if (!LIVE || !auth.user) return;
+  try {
+    const [f, m] = await Promise.all([remote.myFinds(), remote.myDrops(auth.user.id)]);
+    opened.clear(); f.forEach(x => opened.add(typeof x === 'string' ? x : x.my_finds));
+    mine.clear(); m.forEach(id => mine.add(id));
+    saveSets(); draw();
+  } catch (e) { console.warn(e); }
+}
+function onLogout() {
+  profileName = ''; ls.set('profileName', '');
+  mine.clear(); opened.clear(); signed.clear(); saveSets();
+}
 
 /* ---------- map ---------- */
 const view = ls.get('view', { c: [55.751, 37.618], z: 4 });
@@ -250,7 +403,7 @@ function showDrop(id) {
   if (ring) map.removeLayer(ring);
   ring = L.circle([d.lat, d.lng], { radius: d.radius, color: KINDS[d.kind].c, weight: 2, dashArray: '6 6', fillOpacity: .08, interactive: false }).addTo(map);
   renderDrop();
-  if (opened.has(d.id) || mine.has(d.id)) tryOpen(true);
+  if ((opened.has(d.id) || mine.has(d.id)) && !needsLogin()) tryOpen(true);
 }
 function renderDrop() {
   const { d, result } = current, k = KINDS[d.kind];
@@ -262,7 +415,7 @@ function renderDrop() {
   if (result && result.status === 'ok') {
     h += `<div class="box"><div class="secret">${esc(result.body || '')}</div>${result.photo ? `<img class="secret-img" src="${esc(result.photo)}" alt="Фото из тайника">` : ''}</div>`;
     if (!result.mine) {
-      if (!signed.has(d.id)) h += `<label for="gNote">Оставь отметку в журнале <small>видят все, кто нашёл</small></label>
+      if (!(LIVE ? result.signed : signed.has(d.id))) h += `<label for="gNote">Оставь отметку в журнале <small>видят все, кто нашёл</small></label>
         <textarea id="gNote" maxlength="300" placeholder="Нашёл! Спасибо"></textarea>
         <div class="row"><button class="btn" id="gSend">Записать</button></div>`;
     }
@@ -282,15 +435,21 @@ function renderDrop() {
     if (d.question) h += `<label for="ans">Загадка: ${esc(d.question)}</label><input type="text" id="ans" autocomplete="off" placeholder="Твой ответ" value="${esc(current.answer || '')}">`;
     if (result && result.status !== 'ok') h += `<div class="err">${statusText(result)}</div>`;
     const can = isMine || (!timeLocked && inReach(d));
-    h += `<div class="row"><button class="btn red" id="openBtn" ${can ? '' : 'disabled'}>${can ? 'Открыть тайник' : 'Пока закрыто'}</button></div>`;
+    h += `<div class="row"><button class="btn red" id="openBtn" ${can ? '' : 'disabled'}>${can ? (needsLogin() ? 'Войти и открыть' : 'Открыть тайник') : 'Пока закрыто'}</button></div>`;
+    if (needsLogin() && !can) h += `<p class="hint">Чтобы открывать тайники, нужно <button type="button" id="loginLink" style="font-weight:800;text-decoration:underline;padding:0;min-height:0">войти</button>.</p>`;
   }
   h += `<div class="row"><a class="btn ghost" href="https://maps.apple.com/?daddr=${d.lat},${d.lng}&dirflg=w" target="_blank" rel="noopener">Маршрут</a>`;
   if (isMine) h += `<button class="btn ghost" id="delBtn">Удалить</button>`;
   h += `</div>`;
   openSheet(h);
-  $('#openBtn')?.addEventListener('click', () => { current.answer = $('#ans')?.value ?? null; tryOpen(false); });
+  $('#openBtn')?.addEventListener('click', () => {
+    current.answer = $('#ans')?.value ?? null;
+    const id = current.d.id, ans = current.answer;
+    requireLogin(() => { showDrop(id); if (current) { current.answer = ans; tryOpen(false); } });
+  });
   $('#ans')?.addEventListener('keydown', e => { if (e.key === 'Enter') $('#openBtn').click(); });
   $('#gSend')?.addEventListener('click', sendNote);
+  $('#loginLink')?.addEventListener('click', () => { const id = current.d.id; requireLogin(() => showDrop(id)); });
   $('#delBtn')?.addEventListener('click', delDrop);
 }
 const lockSvg = '<svg viewBox="0 0 44 44" fill="none" stroke="#15131a" stroke-width="3" stroke-linecap="round"><rect x="8" y="19" width="28" height="20" rx="5" fill="#ffd23f"/><path d="M14 19v-5a8 8 0 0 1 16 0v5"/><path d="M22 27v5"/></svg>';
@@ -321,7 +480,10 @@ async function tryOpen(silent) {
       draw();
     }
     renderDrop();
-  } catch (e) { toast('Ошибка: ' + e.message); renderDrop(); }
+  } catch (e) {
+    if (e.needLogin) { await auth.logout(); onLogout(); const id = d.id; return requireLogin(() => showDrop(id)); }
+    toast('Ошибка: ' + e.message); if (current?.d === d) renderDrop();
+  }
 }
 async function sendNote() {
   const t = $('#gNote').value.trim(); if (!t) return;
@@ -338,10 +500,10 @@ async function delDrop() {
 
 /* ---------- create ---------- */
 let draft = null, photoBlob = null;
-$('#btnDrop').onclick = () => {
+$('#btnDrop').onclick = () => requireLogin(() => {
   draft = { kind: 'note', where: me ? 'here' : 'map', radius: 50, lat: null, lng: null };
   photoBlob = null; renderForm();
-};
+});
 function renderForm(err) {
   const k = draft.kind;
   let h = `<h2 id="sheetTitle">Новый тайник</h2>
@@ -364,8 +526,8 @@ function renderForm(err) {
   <label>Где</label>
   <div class="seg" id="fWhere"><button type="button" data-v="here" aria-pressed="${draft.where === 'here'}">Где я стою</button><button type="button" data-v="map" aria-pressed="${draft.where === 'map'}">${draft.where === 'map' && draft.lat != null ? 'Выбрано на карте' : 'Выбрать на карте'}</button></div>
   <p class="hint">${draft.where === 'here' ? (me ? `Твоя точка, точность ±${Math.round(me.acc)} м` : 'Жду GPS…') : draft.lat != null ? `${draft.lat.toFixed(5)}, ${draft.lng.toFixed(5)} · такие тайники помечаются «поставлен с карты»` : 'Нажми, чтобы указать точку'}</p>
-  <label for="fName">Подпись автора</label>
-  <input type="text" id="fName" maxlength="40" placeholder="аноним" value="${esc(myName)}">
+  ${LIVE ? `<p class="hint">Подпись: <b>${esc(authorName())}</b> · ник меняется в профиле</p>` : `<label for="fName">Подпись автора</label>
+  <input type="text" id="fName" maxlength="40" placeholder="аноним" value="${esc(myName)}">`}
   ${err ? `<div class="err">${esc(err)}</div>` : ''}
   <div class="row"><button class="btn red" id="fSave">Спрятать тайник</button></div>
   ${LIVE ? '' : '<div class="mode">Локальный режим: тайник увидишь только ты на этом телефоне. Подключи общую базу в настройках, чтобы тайники видели все.</div>'}`;
@@ -417,7 +579,7 @@ async function save() {
   const b = $('#fSave'); b.disabled = true; b.textContent = photoBlob ? 'Загружаю фото…' : 'Прячу…';
   try {
     const id = await store.create({
-      lat, lng, kind: k, title: draft.title.trim(), body: (draft.body || '').trim(), author: myName,
+      lat, lng, kind: k, title: draft.title.trim(), body: (draft.body || '').trim(), author: authorName(),
       radius: draft.radius, on_spot: draft.where === 'here',
       question: k === 'riddle' ? draft.question.trim() : null, answer: k === 'riddle' ? draft.answer.trim() : null,
       open_at: k === 'capsule' ? new Date(draft.open).toISOString() : null,
@@ -426,7 +588,10 @@ async function save() {
     mine.add(id); saveSets(); draft = null; photoBlob = null;
     closeSheet(); toast('Тайник спрятан!'); map.setView([lat, lng], Math.max(map.getZoom(), 17));
     await load(); showDrop(id);
-  } catch (e) { renderForm('Не сохранилось: ' + e.message); }
+  } catch (e) {
+    if (e.needLogin) { await auth.logout(); onLogout(); return requireLogin(() => renderForm()); }
+    renderForm('Не сохранилось: ' + e.message);
+  }
 }
 
 /* pick on map */
@@ -479,19 +644,35 @@ $('#btnSettings').onclick = renderSettings;
 function renderSettings() {
   current = null;
   const standalone = matchMedia('(display-mode: standalone)').matches || navigator.standalone;
-  openSheet(`<h2 id="sheetTitle">Профиль</h2>
-  <label for="sName">Твой ник <small>подписывает тайники и находки</small></label>
-  <input type="text" id="sName" maxlength="40" placeholder="аноним" value="${esc(myName)}">
-  <div class="meta" style="margin-top:12px"><span>Спрятал: ${mine.size}</span><span>Нашёл: ${opened.size}</span></div>
-  <div class="mode ${LIVE ? 'live' : ''}">${LIVE ? 'Общая база подключена: тайники видят все пользователи.' : 'Локальный режим: тайники хранятся только на этом устройстве.'}</div>
+  const u = LIVE && auth.user;
+  let h = `<h2 id="sheetTitle">Профиль</h2>`;
+  if (LIVE && !u) h += `<p class="hint" style="font-size:15px">Войди по почте, чтобы прятать и открывать тайники. Пароль не нужен — придёт код.</p>
+    <div class="row"><button class="btn red" id="sLogin">Войти по почте</button></div>`;
+  else h += `${u ? `<p class="hint" style="font-size:15px">Вошёл как <b>${esc(u.email)}</b></p>` : ''}
+    <label for="sName">Твой ник <small>подписывает тайники и находки</small></label>
+    <input type="text" id="sName" maxlength="40" placeholder="аноним" value="${esc(LIVE ? profileName : myName)}">
+    ${LIVE ? `<div class="row"><button class="btn ghost" id="sSaveName">Сохранить ник</button></div>` : ''}
+    <div class="meta" style="margin-top:12px"><span>Спрятал: ${mine.size}</span><span>Нашёл: ${opened.size}</span></div>`;
+  h += `<div class="mode ${LIVE ? 'live' : ''}">${LIVE ? 'Общая база подключена: тайники видят все пользователи.' : 'Локальный режим: тайники хранятся только на этом устройстве.'}</div>
   ${standalone ? '' : `<h3>Поставить на iPhone</h3><p class="hint" style="font-size:15px">Открой в Safari → кнопка «Поделиться» → «На экран Домой». Приложение откроется во весь экран, как обычное.</p>`}
+  ${u ? `<div class="row"><button class="btn ghost" id="sLogout">Выйти из аккаунта</button></div>` : ''}
   <details style="margin-top:18px"><summary style="font-weight:800;cursor:pointer;min-height:44px;display:flex;align-items:center">Подключение к базе (для разработчика)</summary>
     <label for="sUrl">Supabase URL</label><input type="text" id="sUrl" autocomplete="off" value="${esc(cfgOverride?.url || '')}" placeholder="https://xxxx.supabase.co">
     <label for="sKey">Anon / publishable key</label><input type="text" id="sKey" autocomplete="off" value="${esc(cfgOverride?.key || '')}" placeholder="${esc(window.TAINIK_CONFIG?.url ? 'берётся из config.js' : 'sb_publishable_…')}">
     <div class="row"><button class="btn ghost" id="sSaveCfg">Сохранить и перезапустить</button></div>
     <p class="hint">Пустые поля — использовать config.js.</p>
-  </details>`);
-  $('#sName').oninput = e => { myName = e.target.value.trim(); ls.set('name', myName); };
+  </details>`;
+  openSheet(h);
+  $('#sLogin')?.addEventListener('click', () => requireLogin(renderSettings));
+  if (!LIVE) $('#sName').oninput = e => { myName = e.target.value.trim(); ls.set('name', myName); };
+  $('#sSaveName')?.addEventListener('click', async e => {
+    const nick = $('#sName').value.trim(); if (!nick) return toast('Ник не может быть пустым');
+    e.target.disabled = true;
+    try { await remote.saveProfile(auth.user.id, nick); profileName = nick; ls.set('profileName', nick); toast('Ник сохранён. Новые тайники будут подписаны им'); }
+    catch (er) { toast('Ошибка: ' + er.message); }
+    e.target.disabled = false;
+  });
+  $('#sLogout')?.addEventListener('click', async () => { await auth.logout(); onLogout(); draw(); renderSettings(); toast('Ты вышел'); });
   $('#sSaveCfg').onclick = () => {
     const url = $('#sUrl').value.trim(), key = $('#sKey').value.trim();
     ls.set('cfg', url && key ? { url, key } : null); location.reload();
@@ -501,5 +682,6 @@ function renderSettings() {
 /* ---------- boot ---------- */
 load();
 startGps();
+if (LIVE && auth.user) syncMine();
 if ('serviceWorker' in navigator && location.protocol === 'https:') navigator.serviceWorker.register('sw.js').catch(() => {});
 }
