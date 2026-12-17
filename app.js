@@ -184,6 +184,7 @@ const authorName = () => LIVE ? (profileName || 'аноним') : (myName || 'а
 
 /* ---------- login ---------- */
 const needsLogin = () => LIVE && !auth.user;
+const OTP_LEN = 8; // длина кода в письме (Supabase → Authentication → Email OTP Length)
 let login = null; // { step, email, then, err, busy, cooldown }
 function requireLogin(then) {
   if (!needsLogin()) return then(), true;
@@ -199,7 +200,7 @@ function renderLogin() {
     <div class="row"><button class="btn red" id="lGo">${L_.busy ? 'Отправляю…' : 'Получить код'}</button></div>`;
   if (L_.step === 'code') h += `<p class="hint" style="font-size:15px">Код отправлен на <b>${esc(L_.email)}</b>. Если письма нет — загляни в «Спам».</p>
     <label for="lCode">Код из письма</label>
-    <input type="text" id="lCode" inputmode="numeric" autocomplete="one-time-code" maxlength="10" placeholder="123456" style="font-size:24px;letter-spacing:.2em;font-weight:800">
+    <input type="text" id="lCode" inputmode="numeric" autocomplete="one-time-code" maxlength="10" placeholder="12345678" style="font-size:24px;letter-spacing:.2em;font-weight:800">
     ${L_.err ? `<div class="err">${esc(L_.err)}</div>` : ''}
     <div class="row"><button class="btn red" id="lGo">${L_.busy ? 'Проверяю…' : 'Войти'}</button></div>
     <div class="row"><button class="btn ghost" id="lBack">Другая почта</button><button class="btn ghost" id="lAgain" ${L_.cooldown ? 'disabled' : ''}>${L_.cooldown ? `Ещё раз через ${L_.cooldown} с` : 'Отправить ещё раз'}</button></div>`;
@@ -211,7 +212,7 @@ function renderLogin() {
   openSheet(h);
   const inp = $('#lEmail') || $('#lCode') || $('#lNick');
   inp.addEventListener('keydown', e => { if (e.key === 'Enter') $('#lGo').click(); });
-  if ($('#lCode')) $('#lCode').addEventListener('input', e => { const v = e.target.value.replace(/\D/g, ''); e.target.value = v; if (v.length === 6 && !login.busy) $('#lGo').click(); });
+  if ($('#lCode')) $('#lCode').addEventListener('input', e => { const v = e.target.value.replace(/\D/g, ''); e.target.value = v; if (v.length === OTP_LEN && !login.busy) $('#lGo').click(); });
   $('#lGo').disabled = !!L_.busy;
   $('#lGo').onclick = loginStep;
   $('#lBack')?.addEventListener('click', () => { login.step = 'email'; login.err = null; renderLogin(); });
