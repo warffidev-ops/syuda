@@ -1,5 +1,5 @@
 // Кэш оболочки приложения: открывается даже без сети (карта и база — только онлайн)
-const V = 'syuda-v5';
+const V = 'syuda-v6';
 const SHELL = ['./', 'index.html', 'app.js', 'config.js', 'manifest.webmanifest', 'icon.svg', 'apple-touch-icon.png',
   'https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.min.js',
   'https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.min.css'];

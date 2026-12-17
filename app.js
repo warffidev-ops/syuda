@@ -140,7 +140,11 @@ const remote = (() => {
     saveProfile: (id, name) => call('/rest/v1/profiles?on_conflict=id', { method: 'POST', headers: { Prefer: 'resolution=merge-duplicates,return=minimal' }, body: JSON.stringify({ id, name }) }),
     claim: () => rpc('claim_device', { p_token: token }),
     myFinds: () => rpc('my_finds', {}),
-    async myDrops(id) { return (await call(`/rest/v1/drops?owner=eq.${encodeURIComponent(id)}&select=id`)).map(x => x.id); }
+    async myDrops(id) { return (await call(`/rest/v1/drops?owner=eq.${encodeURIComponent(id)}&select=id`)).map(x => x.id); },
+    report: (id, reason, note) => rpc('report_drop', { p_id: id, p_reason: reason, p_note: note || null }),
+    isAdmin: () => rpc('is_admin', {}),
+    modQueue: () => rpc('mod_queue', {}),
+    modResolve: (id, action) => rpc('mod_resolve', { p_id: id, p_action: action })
   };
 })();
 
@@ -266,8 +270,11 @@ async function afterLogin() {
   load();
   if (then) then();
 }
+let isAdmin = ls.get('isAdmin', false);
+const reported = new Set(ls.get('reported', []));
 async function syncMine() {
   if (!LIVE || !auth.user) return;
+  remote.isAdmin().then(v => { isAdmin = v === true; ls.set('isAdmin', isAdmin); }).catch(() => {});
   try {
     const [f, m] = await Promise.all([remote.myFinds(), remote.myDrops(auth.user.id)]);
     opened.clear(); f.forEach(x => opened.add(typeof x === 'string' ? x : x.my_finds));
@@ -277,7 +284,8 @@ async function syncMine() {
 }
 function onLogout() {
   profileName = ''; ls.set('profileName', '');
-  mine.clear(); opened.clear(); signed.clear(); saveSets();
+  mine.clear(); opened.clear(); signed.clear(); reported.clear(); saveSets();
+  isAdmin = false; ls.set('isAdmin', false); ls.set('reported', []);
 }
 
 /* ---------- map ---------- */
@@ -412,7 +420,8 @@ function renderDrop() {
   const left = d.max_finds ? Math.max(0, d.max_finds - d.finds) : null;
   let h = `<span class="kindtag" style="background:${k.c}">${glyph(d.kind)}${k.n}</span>
     <h2 id="sheetTitle">${esc(d.title)}</h2>
-    <div class="meta"><span>от ${esc(d.author)}</span><span>${ago(d.created_at)}</span><span>нашли: ${d.finds}</span>${d.on_spot ? '' : '<span>поставлен с карты</span>'}${d.demo ? '<span>демо</span>' : ''}</div>`;
+    <div class="meta"><span>от ${esc(d.author)}</span><span>${ago(d.created_at)}</span><span>нашли: ${d.finds}</span>${d.on_spot ? '' : '<span>поставлен с карты</span>'}${d.demo ? '<span>демо</span>' : ''}</div>
+    ${d.hidden ? '<div class="err">Скрыт с карты из-за жалоб. Его видишь только ты, пока модератор не проверит.</div>' : ''}`;
   if (result && result.status === 'ok') {
     h += `<div class="box"><div class="secret">${esc(result.body || '')}</div>${result.photo ? `<img class="secret-img" src="${esc(result.photo)}" alt="Фото из тайника">` : ''}</div>`;
     if (!result.mine) {
@@ -442,7 +451,11 @@ function renderDrop() {
   h += `<div class="row"><a class="btn ghost" href="https://maps.apple.com/?daddr=${d.lat},${d.lng}&dirflg=w" target="_blank" rel="noopener">Маршрут</a>`;
   if (isMine) h += `<button class="btn ghost" id="delBtn">Удалить</button>`;
   h += `</div>`;
+  if (LIVE && !isMine) h += reported.has(d.id)
+    ? `<p class="hint" style="text-align:center">Ты пожаловался на этот тайник</p>`
+    : `<div class="row"><button class="btn ghost" id="repBtn" style="min-height:44px;font-size:14px;background:none;color:var(--mute);text-decoration:underline">Пожаловаться</button></div>`;
   openSheet(h);
+  $('#repBtn')?.addEventListener('click', () => { const dd = current.d; requireLogin(() => renderReport(dd)); });
   $('#openBtn')?.addEventListener('click', () => {
     current.answer = $('#ans')?.value ?? null;
     const id = current.d.id, ans = current.answer;
@@ -452,6 +465,68 @@ function renderDrop() {
   $('#gSend')?.addEventListener('click', sendNote);
   $('#loginLink')?.addEventListener('click', () => { const id = current.d.id; requireLogin(() => showDrop(id)); });
   $('#delBtn')?.addEventListener('click', delDrop);
+}
+/* ---------- жалобы ---------- */
+const REASONS = { spam: 'Спам или реклама', abuse: 'Оскорбления или травля', danger: 'Опасное или незаконное', personal: 'Чужие личные данные', other: 'Другое' };
+function renderReport(d, reason, err) {
+  current = null;
+  openSheet(`<h2 id="sheetTitle">Жалоба</h2>
+    <p class="hint" style="font-size:15px">На тайник «${esc(d.title)}» от ${esc(d.author)}. После нескольких жалоб тайник скрывается с карты до проверки.</p>
+    <label>Что не так</label>
+    <div class="reasons">${Object.entries(REASONS).map(([k, n]) => `<button type="button" data-r="${k}" aria-pressed="${reason === k}">${n}</button>`).join('')}</div>
+    <label for="rNote">Подробнее <small>необязательно</small></label>
+    <textarea id="rNote" maxlength="300" style="min-height:80px" placeholder="Что именно не так"></textarea>
+    ${err ? `<div class="err">${esc(err)}</div>` : ''}
+    <div class="row"><button class="btn ghost" id="rCancel">Назад</button><button class="btn red" id="rSend" ${reason ? '' : 'disabled'}>Отправить</button></div>`);
+  const note = $('#rNote'); note.value = renderReport.note || '';
+  note.oninput = () => { renderReport.note = note.value; };
+  body.querySelector('.reasons').onclick = e => { const r = e.target.closest('button')?.dataset.r; if (r) renderReport(d, r); };
+  $('#rCancel').onclick = () => { renderReport.note = ''; showDrop(d.id); };
+  $('#rSend').onclick = async () => {
+    const b = $('#rSend'); b.disabled = true; b.textContent = 'Отправляю…';
+    try {
+      const r = await remote.report(d.id, reason, note.value.trim());
+      renderReport.note = '';
+      if (r.status === 'own') return renderReport(d, reason, 'Это твой тайник — его можно просто удалить');
+      reported.add(d.id); ls.set('reported', [...reported]);
+      if (r.status === 'ok' && r.hidden) { drops = drops.filter(x => x.id !== d.id); draw(); closeSheet(); return toast('Спасибо! Тайник скрыт до проверки'); }
+      if (r.status === 'gone') { closeSheet(); load(); return toast('Этого тайника уже нет'); }
+      toast(r.status === 'already' ? 'Ты уже жаловался на этот тайник' : 'Спасибо! Жалоба отправлена');
+      showDrop(d.id);
+    } catch (e) {
+      if (e.needLogin) { await auth.logout(); onLogout(); return requireLogin(() => renderReport(d, reason)); }
+      renderReport(d, reason, 'Не отправилось: ' + e.message);
+    }
+  };
+}
+async function renderMod() {
+  current = null;
+  openSheet(`<h2 id="sheetTitle">Модерация</h2><div class="empty">Загружаю жалобы…</div>`);
+  let q;
+  try { q = await remote.modQueue(); }
+  catch (e) { return openSheet(`<h2 id="sheetTitle">Модерация</h2><div class="err">${esc(e.message)}</div>`); }
+  const card = x => `<div class="box mod" data-id="${esc(x.id)}">
+    <span class="kindtag" style="background:${KINDS[x.kind]?.c || '#15131a'}">${KINDS[x.kind] ? glyph(x.kind) : ''}${esc(KINDS[x.kind]?.n || x.kind)}</span>
+    <h3 style="margin:8px 0 4px;overflow-wrap:anywhere">${esc(x.title)}</h3>
+    <div class="meta"><span>от ${esc(x.author)}</span><span>${ago(x.created_at)}</span><span><b style="color:${x.hidden ? '#c2210a' : 'inherit'}">${x.hidden ? 'скрыт' : 'на карте'}</b></span><span>жалоб: ${x.reports}</span></div>
+    ${x.question ? `<p class="hint">Загадка: ${esc(x.question)}</p>` : ''}
+    <div class="secret" style="margin-top:10px;font-size:15px;background:#f7f1e6;border-radius:12px;padding:10px">${esc(x.body || '—')}</div>
+    ${x.photo ? `<img class="secret-img" src="${esc(x.photo)}" alt="Фото из тайника">` : ''}
+    <ul class="log" style="margin-top:8px">${(x.items || []).map(r => `<li><b>${esc(REASONS[r.reason] || r.reason)}</b><span>${ago(r.at)}</span>${r.note ? `<p>${esc(r.note)}</p>` : ''}</li>`).join('')}</ul>
+    <div class="row"><button class="btn ghost" data-a="map">На карте</button><button class="btn ghost" data-a="keep">Оставить</button><button class="btn" data-a="delete" style="background:#c2210a">Удалить</button></div>
+  </div>`;
+  openSheet(`<h2 id="sheetTitle">Модерация</h2>
+    <p class="hint" style="font-size:15px">«Оставить» — вернуть тайник на карту и сбросить жалобы. «Удалить» — удалить навсегда.</p>
+    ${q.length ? q.map(card).join('') : '<div class="empty">Жалоб нет</div>'}`);
+  body.querySelectorAll('.mod').forEach(el => el.onclick = async e => {
+    const b = e.target.closest('button[data-a]'); if (!b) return;
+    const x = q.find(z => z.id === el.dataset.id), a = b.dataset.a;
+    if (a === 'map') { closeSheet(); return map.setView([x.lat, x.lng], 17); }
+    if (a === 'delete' && b.dataset.sure !== '1') { b.dataset.sure = '1'; b.textContent = 'Точно?'; return; }
+    b.disabled = true;
+    try { await remote.modResolve(x.id, a); toast(a === 'delete' ? 'Тайник удалён' : 'Тайник оставлен'); load(); renderMod(); }
+    catch (er) { toast('Ошибка: ' + er.message); b.disabled = false; }
+  });
 }
 const lockSvg = '<svg viewBox="0 0 44 44" fill="none" stroke="#15131a" stroke-width="3" stroke-linecap="round"><rect x="8" y="19" width="28" height="20" rx="5" fill="#ffd23f"/><path d="M14 19v-5a8 8 0 0 1 16 0v5"/><path d="M22 27v5"/></svg>';
 const statusText = r => ({
@@ -653,7 +728,8 @@ function renderSettings() {
     <label for="sName">Твой ник <small>подписывает тайники и находки</small></label>
     <input type="text" id="sName" maxlength="40" placeholder="аноним" value="${esc(LIVE ? profileName : myName)}">
     ${LIVE ? `<div class="row"><button class="btn ghost" id="sSaveName">Сохранить ник</button></div>` : ''}
-    <div class="meta" style="margin-top:12px"><span>Спрятал: ${mine.size}</span><span>Нашёл: ${opened.size}</span></div>`;
+    <div class="meta" style="margin-top:12px"><span>Спрятал: ${mine.size}</span><span>Нашёл: ${opened.size}</span></div>
+    ${u && isAdmin ? `<div class="row"><button class="btn" id="sMod">Модерация жалоб</button></div>` : ''}`;
   h += `<div class="mode ${LIVE ? 'live' : ''}">${LIVE ? 'Общая база подключена: тайники видят все пользователи.' : 'Локальный режим: тайники хранятся только на этом устройстве.'}</div>
   ${standalone ? '' : `<h3>Поставить на iPhone</h3><p class="hint" style="font-size:15px">Открой в Safari → кнопка «Поделиться» → «На экран Домой». Приложение откроется во весь экран, как обычное.</p>`}
   ${u ? `<div class="row"><button class="btn ghost" id="sLogout">Выйти из аккаунта</button></div>` : ''}
@@ -673,6 +749,7 @@ function renderSettings() {
     catch (er) { toast('Ошибка: ' + er.message); }
     e.target.disabled = false;
   });
+  $('#sMod')?.addEventListener('click', renderMod);
   $('#sLogout')?.addEventListener('click', async () => { await auth.logout(); onLogout(); draw(); renderSettings(); toast('Ты вышел'); });
   $('#sSaveCfg').onclick = () => {
     const url = $('#sUrl').value.trim(), key = $('#sKey').value.trim();
