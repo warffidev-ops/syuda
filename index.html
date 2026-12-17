@@ -1,0 +1,181 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover,maximum-scale=1">
+<title>Сюда!</title>
+<meta name="description" content="Карта тайников: оставляй записки, подарки и пасхалки в реальных местах. Открыть их можно, только придя на место.">
+<meta name="theme-color" content="#15131a">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<meta name="apple-mobile-web-app-title" content="Сюда!">
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="icon" href="icon.svg" type="image/svg+xml">
+<link rel="apple-touch-icon" href="apple-touch-icon.png">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Unbounded:wght@600;800&family=Manrope:wght@500;700;800&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.min.css">
+<style>
+:root{--ink:#15131a;--paper:#fffaf0;--red:#ff4d2e;--sun:#ffd23f;--sea:#2b59ff;--mute:#6d6775;--line:#e9e1d1;
+  --st:env(safe-area-inset-top);--sb:env(safe-area-inset-bottom);--sl:env(safe-area-inset-left);--sr:env(safe-area-inset-right)}
+*{box-sizing:border-box;min-width:0;-webkit-tap-highlight-color:transparent}
+html,body{margin:0;height:100%;overflow:hidden;background:var(--ink);color:var(--ink);font:16px/1.45 Manrope,system-ui,sans-serif}
+button,input,select,textarea{font:inherit;color:inherit}
+button{cursor:pointer;border:0;background:none}
+:focus-visible{outline:3px solid var(--sea);outline-offset:2px}
+#map{position:fixed;inset:0;background:#e8e4da}
+.leaflet-container{font:inherit}
+.leaflet-control-attribution{font-size:10px;margin-bottom:calc(var(--sb) + 2px)!important}
+
+/* top bar */
+#top{position:fixed;z-index:500;top:calc(var(--st) + 10px);left:calc(var(--sl) + 10px);right:calc(var(--sr) + 10px);display:flex;gap:8px;align-items:center;pointer-events:none}
+#top>*{pointer-events:auto}
+.brand{display:flex;align-items:center;gap:10px;background:var(--ink);color:var(--paper);border-radius:16px;padding:8px 14px 8px 8px;box-shadow:0 6px 20px #0004}
+.brand svg{width:30px;height:30px;flex:none}
+.brand b{font:800 18px/1 Unbounded,sans-serif;letter-spacing:-.02em}
+.brand small{display:block;font-size:12px;opacity:.7;margin-top:3px;white-space:nowrap}
+#top .sp{flex:1}
+.round{width:48px;height:48px;border-radius:16px;background:var(--paper);box-shadow:0 6px 20px #0003;display:grid;place-items:center;flex:none}
+.round svg{width:24px;height:24px}
+
+/* bottom bar */
+#bottom{position:fixed;z-index:500;left:calc(var(--sl) + 10px);right:calc(var(--sr) + 10px);bottom:calc(var(--sb) + 18px);display:flex;gap:8px;align-items:flex-end;pointer-events:none}
+#bottom>*{pointer-events:auto}
+#bottom .sp{flex:1}
+.drop-btn{height:60px;padding:0 24px 0 18px;border-radius:20px;background:var(--red);color:#fff;font:800 17px Unbounded,sans-serif;display:flex;align-items:center;gap:10px;box-shadow:0 10px 26px #ff4d2e66}
+.drop-btn svg{width:28px;height:28px}
+.stack-col{display:flex;flex-direction:column;gap:8px}
+#gpsState{position:fixed;z-index:500;left:50%;transform:translateX(-50%);top:calc(var(--st) + 70px);background:var(--ink);color:var(--paper);padding:7px 14px;border-radius:99px;font-size:13px;font-weight:700;white-space:nowrap;box-shadow:0 6px 20px #0004}
+#gpsState:empty{display:none}
+
+/* markers */
+.pin{width:44px;height:52px;position:relative;filter:drop-shadow(0 4px 6px #0005)}
+.pin svg{width:44px;height:52px}
+.pin.near::after{content:"";position:absolute;left:2px;top:2px;width:40px;height:40px;border-radius:50%;border:3px solid var(--sun);animation:ring 1.6s ease-out infinite}
+.pin.opened{opacity:.55}
+@keyframes ring{from{transform:scale(1);opacity:1}to{transform:scale(1.9);opacity:0}}
+.me{width:22px;height:22px;border-radius:50%;background:var(--sea);border:4px solid #fff;box-shadow:0 0 0 6px #2b59ff33,0 3px 8px #0005}
+.pick{width:44px;height:52px;filter:drop-shadow(0 6px 8px #0006);animation:bob 1s ease-in-out infinite alternate}
+@keyframes bob{to{transform:translateY(-6px)}}
+.cluster{width:46px;height:46px;border-radius:50%;background:var(--ink);color:var(--sun);display:grid;place-items:center;font:800 15px Unbounded,sans-serif;border:3px solid var(--sun);box-shadow:0 4px 10px #0005}
+
+/* sheet */
+#scrim{position:fixed;inset:0;z-index:900;background:#15131a66;opacity:0;pointer-events:none;transition:opacity .2s}
+#scrim.on{opacity:1;pointer-events:auto}
+#sheet{position:fixed;z-index:1000;left:0;right:0;bottom:0;max-height:88vh;max-height:88dvh;background:var(--paper);border-radius:26px 26px 0 0;
+  transform:translateY(105%);transition:transform .28s cubic-bezier(.2,.9,.3,1);display:flex;flex-direction:column;box-shadow:0 -10px 40px #0004;
+  max-width:640px;margin:0 auto}
+#sheet.on{transform:none}
+.grab{width:44px;height:5px;border-radius:9px;background:#d8cfbf;margin:10px auto 0;flex:none}
+#sheetBody{overflow-y:auto;padding:12px calc(var(--sr) + 20px) calc(var(--sb) + 24px) calc(var(--sl) + 20px);overscroll-behavior:contain}
+.x{position:absolute;right:12px;top:12px;width:44px;height:44px;border-radius:14px;display:grid;place-items:center;background:#f1e9da}
+.x svg{width:20px;height:20px}
+h2{font:800 24px/1.1 Unbounded,sans-serif;margin:6px 52px 6px 0;letter-spacing:-.02em;overflow-wrap:anywhere}
+h3{font:800 15px Unbounded,sans-serif;margin:22px 0 8px}
+.meta{color:var(--mute);font-size:14px;display:flex;flex-wrap:wrap;gap:4px 14px}
+.kindtag{display:inline-flex;align-items:center;gap:6px;font-weight:800;font-size:13px;padding:4px 10px 4px 6px;border-radius:99px;color:#fff}
+.kindtag svg{width:18px;height:18px}
+.box{margin-top:16px;border-radius:18px;padding:16px;background:#fff;border:2px solid var(--line)}
+.secret{white-space:pre-wrap;overflow-wrap:anywhere;font-size:17px}
+.secret-img{display:block;width:100%;border-radius:14px;margin-top:12px;background:#eee}
+.locked{display:flex;gap:14px;align-items:center}
+.locked svg{width:44px;height:44px;flex:none}
+.dist{font:800 28px/1 Unbounded,sans-serif}
+.bar{height:10px;border-radius:9px;background:#efe6d6;overflow:hidden;margin-top:10px}
+.bar i{display:block;height:100%;background:var(--red);border-radius:9px}
+.btn{min-height:52px;border-radius:16px;padding:0 20px;font-weight:800;font-size:16px;background:var(--ink);color:var(--paper);display:inline-flex;align-items:center;justify-content:center;gap:8px;width:100%}
+.btn.red{background:var(--red);color:#fff}
+.btn.ghost{background:#f1e9da;color:var(--ink)}
+.btn[disabled]{opacity:.45;cursor:default}
+.row{display:flex;gap:8px;margin-top:12px}
+.row>*{flex:1}
+.log{list-style:none;margin:0;padding:0}
+.log li{padding:10px 0;border-top:1px solid var(--line)}
+.log li:first-child{border-top:0}
+.log b{font-weight:800}
+.log span{color:var(--mute);font-size:13px;margin-left:6px}
+.log p{margin:4px 0 0;overflow-wrap:anywhere}
+
+/* form */
+label{display:block;font-weight:800;font-size:14px;margin:16px 0 6px}
+label small{font-weight:600;color:var(--mute)}
+input[type=text],input[type=datetime-local],textarea,select{width:100%;font-size:16px;border:2px solid var(--line);background:#fff;border-radius:14px;padding:12px 14px;min-height:50px}
+textarea{min-height:110px;resize:vertical}
+input:focus,textarea:focus,select:focus{border-color:var(--ink);outline:none}
+.kinds{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:8px}
+.kinds button{border:2px solid var(--line);background:#fff;border-radius:16px;padding:10px 4px;display:flex;flex-direction:column;align-items:center;gap:4px;font-weight:800;font-size:13px;min-height:76px}
+.kinds button svg{width:30px;height:30px}
+.kinds button[aria-pressed=true]{border-color:var(--ink);background:var(--ink);color:var(--paper)}
+.seg{display:flex;background:#f1e9da;border-radius:14px;padding:4px;gap:4px}
+.seg button{flex:1;min-height:44px;border-radius:11px;font-weight:800;font-size:14px}
+.seg button[aria-pressed=true]{background:#fff;box-shadow:0 2px 6px #0002}
+.hint{font-size:13px;color:var(--mute);margin-top:6px}
+.photo-prev{width:100%;max-height:220px;object-fit:cover;border-radius:14px;margin-top:8px;display:block}
+.filebtn{display:flex;align-items:center;justify-content:center;gap:8px;min-height:50px;border:2px dashed #cdbfa6;border-radius:14px;font-weight:800;cursor:pointer;background:#fff;margin:0}
+.filebtn input{position:absolute;opacity:0;width:1px;height:1px}
+.err{color:#c2210a;font-weight:700;font-size:14px;margin-top:10px}
+.list{list-style:none;padding:0;margin:8px 0 0}
+.list li button{width:100%;display:flex;gap:12px;align-items:center;text-align:left;padding:12px 4px;border-top:1px solid var(--line)}
+.list li:first-child button{border-top:0}
+.list .ic{width:42px;height:42px;border-radius:14px;display:grid;place-items:center;flex:none}
+.list .ic svg{width:26px;height:26px}
+.list .t{flex:1;font-weight:800;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.list .t small{display:block;font-weight:600;color:var(--mute);font-size:13px}
+.list .d{font-weight:800;font-size:14px;white-space:nowrap}
+.empty{color:var(--mute);padding:20px 0;text-align:center}
+.tabs{display:flex;gap:6px;margin:4px 52px 4px 0;overflow-x:auto}
+.tabs button{min-height:40px;padding:0 14px;border-radius:99px;font-weight:800;font-size:14px;background:#f1e9da;white-space:nowrap}
+.tabs button[aria-pressed=true]{background:var(--ink);color:var(--paper)}
+.mode{font-size:13px;border-radius:12px;padding:10px 12px;background:#fff3c4;margin-top:14px}
+.mode.live{background:#e3ebff}
+#toast{position:fixed;z-index:2000;left:50%;top:calc(var(--st) + 16px);transform:translate(-50%,-150%);background:var(--ink);color:var(--paper);padding:12px 18px;border-radius:14px;font-weight:700;transition:transform .25s;max-width:90vw;text-align:center}
+#toast.on{transform:translate(-50%,0)}
+#pickBar{position:fixed;z-index:600;left:calc(var(--sl) + 10px);right:calc(var(--sr) + 10px);bottom:calc(var(--sb) + 18px);display:none;gap:8px;max-width:520px;margin:0 auto}
+#pickBar.on{display:flex}
+#pickBar .btn{box-shadow:0 8px 24px #0004}
+#pickTip{position:fixed;z-index:600;left:50%;transform:translateX(-50%);top:calc(var(--st) + 76px);background:var(--sun);font-weight:800;padding:9px 16px;border-radius:99px;display:none;white-space:nowrap;box-shadow:0 6px 18px #0003}
+#pickTip.on{display:block}
+body.picking #bottom,body.picking #gpsState{display:none}
+@media (prefers-reduced-motion:reduce){*{animation:none!important;transition:none!important}}
+</style>
+</head>
+<body>
+<div id="map" role="application" aria-label="Карта тайников"></div>
+
+<div id="top">
+  <div class="brand">
+    <svg viewBox="0 0 64 64" aria-hidden="true"><rect width="64" height="64" rx="16" fill="#ff4d2e"/><path d="M32 12c-9 0-16 7-16 16 0 12 16 26 16 26s16-14 16-26c0-9-7-16-16-16z" fill="#ffd23f"/><path d="M24 26h16v11H24z" fill="#15131a"/><path d="M22 22h20v5H22z" fill="#15131a"/><path d="M30 22h4v15h-4z" fill="#ff4d2e"/></svg>
+    <div><b>Сюда!</b><small id="count">загружаю карту…</small></div>
+  </div>
+  <div class="sp"></div>
+  <button class="round" id="btnList" aria-label="Список тайников"><svg viewBox="0 0 24 24" fill="none" stroke="#15131a" stroke-width="2.4" stroke-linecap="round"><path d="M8 6h12M8 12h12M8 18h12M4 6h.01M4 12h.01M4 18h.01"/></svg></button>
+  <button class="round" id="btnSettings" aria-label="Настройки"><svg viewBox="0 0 24 24" fill="none" stroke="#15131a" stroke-width="2.2" stroke-linecap="round"><circle cx="12" cy="8" r="4"/><path d="M4 21c1-4.5 4.5-6.5 8-6.5s7 2 8 6.5"/></svg></button>
+</div>
+<div id="gpsState"></div>
+
+<div id="bottom">
+  <button class="drop-btn" id="btnDrop"><svg viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="2.6" stroke-linecap="round"><path d="M12 5v14M5 12h14"/></svg>Оставить тайник</button>
+  <div class="sp"></div>
+  <div class="stack-col">
+    <button class="round" id="btnLocate" aria-label="Где я"><svg viewBox="0 0 24 24" fill="none" stroke="#2b59ff" stroke-width="2.4" stroke-linecap="round"><circle cx="12" cy="12" r="4"/><path d="M12 2v3M12 19v3M2 12h3M19 12h3"/></svg></button>
+  </div>
+</div>
+
+<div id="pickTip">Двигай карту — тайник в центре</div>
+<div id="pickBar"><button class="btn ghost" id="pickCancel">Отмена</button><button class="btn red" id="pickOk">Сюда</button></div>
+
+<div id="scrim"></div>
+<section id="sheet" role="dialog" aria-modal="true" aria-labelledby="sheetTitle">
+  <div class="grab"></div>
+  <button class="x" id="sheetClose" aria-label="Закрыть"><svg viewBox="0 0 24 24" fill="none" stroke="#15131a" stroke-width="2.6" stroke-linecap="round"><path d="M6 6l12 12M18 6L6 18"/></svg></button>
+  <div id="sheetBody"></div>
+</section>
+<div id="toast" role="status"></div>
+
+<script src="config.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.min.js"></script>
+<script src="app.js"></script>
+</body>
+</html>
